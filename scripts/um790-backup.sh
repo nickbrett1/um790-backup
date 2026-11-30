@@ -128,6 +128,32 @@ MAX_SOURCE_GB="${MAX_SOURCE_GB:-70}"
 EXPECTED_MIN_CONTAINERS="${EXPECTED_MIN_CONTAINERS:-60}"
 CHECK_READ_SUBSET="${CHECK_READ_SUBSET:-10%}"    # weekly cadence, so 10% each run
 
+# The coverage manifest: a small JSON document, written at the end of `backup`,
+# that lists what is under /srv/datasets in the snapshot that was just taken.
+#
+# WHY THE BACKUP RUN WRITES IT. The dashboard's /coverage page used to answer that
+# question by walking the repository itself, and a cold cache made the page take
+# 17s (a full `restic ls --recursive /srv`, ~356k paths) against 5ms warm. The
+# listing is a by-product of a phase that has just spent minutes uploading, and it
+# costs one restic call whose result cannot go stale the way a dashboard cache
+# can: the numbers describe a named snapshot and carry its id.
+#
+# Written to $BASE/coverage rather than $STATE because it is not runtime
+# bookkeeping but a published artifact - the dashboard container mounts that
+# directory read-only. It IS excluded from the backup (deploy/exclude.txt): each
+# manifest would otherwise ride in the next snapshot, and the newest one is always
+# superseded minutes after it is written.
+#
+# The filter is the repo copy, installed into the image at /app/deploy; the
+# dashboard repo carries an identical copy, because it is the document's schema.
+COVERAGE_MANIFEST_PATH="${COVERAGE_MANIFEST_PATH:-$BASE/coverage/latest.json}"
+COVERAGE_MANIFEST_FILTER="${COVERAGE_MANIFEST_FILTER:-/app/deploy/coverage-manifest.jq}"
+# Not configurable on purpose: /srv/datasets is where the dataset tree lives, and
+# the filter hardcodes the same prefix (it rewrites paths relative to it). A knob
+# here that the filter did not follow would produce a manifest of zero datasets
+# with no error - the shape that reads like "nothing is backed up".
+COVERAGE_MANIFEST_SNAPSHOT_ROOT="/srv/datasets"
+
 # How long `check` waits for a lock it did not create. `backup` has had
 # --retry-lock 5m since it was written; `check` had NO lock handling at all, and
 # that asymmetry is a defect of its own, not a missing nicety:
@@ -744,6 +770,74 @@ assert_snapshot_contents() { # snapshot-id
 }
 
 # ---------------------------------------------------------------------------
+# coverage manifest — publish the dataset listing the dashboard reads
+# ---------------------------------------------------------------------------
+# The dashboard's /coverage page answers "what is in /srv/datasets, and how much",
+# and it used to answer by walking the repository itself on first request: one
+# `restic ls --recursive /srv`, ~356k paths, 17.6s cold against 5ms warm. Here the
+# same listing is a by-product of a phase that has just uploaded the repository -
+# ~3s over the datasets subtree alone - and, unlike a dashboard cache, it cannot
+# describe a snapshot other than the one it names.
+#
+# NON-FATAL BY DESIGN. The manifest is an optimisation for a read-only page. A
+# `restic ls` that times out on the sftp transport, or a jq that is missing
+# because the image changed, must not turn a backup that already succeeded into a
+# failed run: the data is in the snapshot either way, and the page falls back to
+# its own (slower) walk. It logs a WARNING the operator can act on and returns 0.
+#
+# ATOMIC: written to a temp file in the destination directory and renamed, so a
+# dashboard polling mid-write never reads half a document - the same rule
+# do_status follows for last_success.json.
+write_coverage_manifest() { # snapshot-id, snapshot-time, snapshot-short
+  local snap=$1 time=$2 short=$3
+  local dir tmp
+
+  dir=${COVERAGE_MANIFEST_PATH%/*}
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    log "WARNING: cannot create ${dir} — no coverage manifest this run; the dashboard will walk the repository itself"
+    return 0
+  fi
+  if [[ ! -f $COVERAGE_MANIFEST_FILTER ]]; then
+    log "WARNING: coverage filter ${COVERAGE_MANIFEST_FILTER} missing — no coverage manifest this run; the dashboard will walk the repository itself"
+    return 0
+  fi
+
+  tmp=$(mktemp "$dir/.latest.XXXXXX" 2>/dev/null) || {
+    log "WARNING: cannot write in ${dir} — no coverage manifest this run"
+    return 0
+  }
+
+  # --recursive is what makes the POSITIONAL path a subtree walk: the `snap:path`
+  # colon form walks the whole subtree regardless of the flag, so using it here
+  # would make the cost invisible. Positional form plus the flag says out loud
+  # that only the datasets subtree is read.
+  #
+  # pipefail is set at the top of this file, so a restic failure cannot be masked
+  # by jq succeeding on empty input - that combination would otherwise publish a
+  # valid-looking document with zero datasets.
+  #
+  # -s (slurp) is NOT optional. restic ls --json emits one document PER LINE, and
+  # without it jq applies the filter once per line and prints ~4000 documents
+  # instead of one - the last of which wins on rename, so the manifest would
+  # describe a single arbitrarily chosen node.
+  if ! restic_run ls --recursive --json "$snap" "$COVERAGE_MANIFEST_SNAPSHOT_ROOT" 2>/dev/null \
+       | jq -sc --arg id "$snap" --arg short "$short" --arg time "$time" \
+            -f "$COVERAGE_MANIFEST_FILTER" >"$tmp"; then
+    log "WARNING: restic ls/jq failed building the coverage manifest — no manifest this run; the dashboard will walk the repository itself"
+    rm -f "$tmp"
+    return 0
+  fi
+
+  if ! mv -f "$tmp" "$COVERAGE_MANIFEST_PATH"; then
+    log "WARNING: cannot publish ${COVERAGE_MANIFEST_PATH} — no coverage manifest this run"
+    rm -f "$tmp"
+    return 0
+  fi
+
+  log "coverage manifest published: ${COVERAGE_MANIFEST_PATH} (snapshot ${short})"
+}
+
+# ---------------------------------------------------------------------------
 # preflight — fail before touching anything
 # ---------------------------------------------------------------------------
 do_preflight() {
@@ -1167,6 +1261,7 @@ do_backup() {
     log "dry-run: would 'restic backup /srv ${STAGE}' with --exclude-file=${EXCLUDES}"
     log "dry-run: tags um790,run:<id>, --host um790, --retry-lock 5m"
     log "dry-run: then would read the snapshot back and assert the staged payload is IN it"
+    log "dry-run: then would publish the coverage manifest to ${COVERAGE_MANIFEST_PATH} (non-fatal)"
     return 0
   fi
 
@@ -1212,12 +1307,22 @@ do_backup() {
   # the snapshot contains what the run was for. The tag is the handle: it is set on
   # this snapshot only, so a stale snapshot from an earlier run can never satisfy
   # the check.
-  local snap
-  snap=$(restic_run snapshots --tag "run:${run_id}" --json 2>/dev/null \
-           | jq -r 'if length > 0 then .[0].id else empty end' || true)
+  local snap_json snap snap_time snap_short
+  snap_json=$(restic_run snapshots --tag "run:${run_id}" --json 2>/dev/null || true)
+  snap=$(printf '%s' "$snap_json" | jq -r 'if length > 0 then .[0].id else empty end' 2>/dev/null || true)
   [[ -n $snap ]] \
     || die "restic reported success but no snapshot carries tag run:${run_id} — cannot verify what was written"
   assert_snapshot_contents "$snap"
+
+  # The manifest describes THIS snapshot, so it is written here, where $snap is in
+  # hand - not in `check` (which is a property test of the repository, and whose
+  # tests pin "exactly two restic calls") and not in `status` (which may not run).
+  # The time and short id are read from the SAME response as the id, rather than
+  # from a second `restic snapshots`, so the three fields cannot end up describing
+  # different snapshots.
+  snap_time=$(printf '%s' "$snap_json" | jq -r 'if length > 0 then .[0].time else empty end' 2>/dev/null || true)
+  snap_short=$(printf '%s' "$snap_json" | jq -r 'if length > 0 then .[0].short_id else empty end' 2>/dev/null || true)
+  write_coverage_manifest "$snap" "$snap_time" "$snap_short"
 
   stamp > "$STATE/backup_done.epoch"
   log "backup ok (run ${run_id})"

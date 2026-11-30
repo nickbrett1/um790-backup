@@ -33,6 +33,8 @@
 #   ssh/           restic/NAS private keys - secrets, must never be snapshotted
 #   staging/.tmp/  dump scratch space; empty on success, but a failed run can
 #                  leave a multi-GB partial behind
+#   coverage/      the dashboard manifest `backup` writes - about the run, not
+#                  data to restore; see the entry below for why it must not be in
 #
 # staging/config, staging/pg and staging/sqlite are deliberately NOT excluded:
 # they are the payload. Verified with this image's restic 0.18.1 - an explicit
@@ -43,7 +45,17 @@
 /srv/.um790-backup/ssh
 /srv/.um790-backup/staging/.tmp
 
-# /srv/appdata/backups — this host's OWN backup output, deliberately PART-covered.
+# coverage/ — the manifest `backup` publishes for the dashboard's /coverage page.
+#
+# Excluded for the same reason state/ is: it is this host's own output about the
+# run, not data to restore. Worse than useless in a snapshot, actually - each run
+# would carry the PREVIOUS run's manifest, describing a snapshot that is already
+# superseded, and the dashboard reads the mounted host copy anyway, so the
+# snapshotted one is never read. The directory is created by write_coverage_manifest
+# (mkdir -p); it holds at most a couple of small JSON files.
+/srv/.um790-backup/coverage
+
+# /srv/appdata/backups
 #
 # The blanket `/srv/backups` line that used to live here was justified as
 # "other machines' data: large, and not ours to restore". That was wrong on the

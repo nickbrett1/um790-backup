@@ -167,6 +167,37 @@ copy, so the live file is never opened writable and never checkpointed. If you
 are tempted to mount a data directory `rw` to make a dump work, that is the thing
 this design declines.
 
+### `COVERAGE_MANIFEST_PATH`
+
+`backup`, after it has verified the snapshot, publishes one small JSON document —
+`$BASE/coverage/latest.json` by default — listing the dataset directories under
+`/srv/datasets` in that snapshot with their file counts and byte totals. The
+dashboard's `/coverage` page reads it through its existing read-only
+`/srv/.um790-backup:/backup` mount, so it makes no restic call: the numbers cost
+one `restic ls --recursive` here, a few seconds against a phase that has just
+uploaded ~45G, instead of ~18s on a cold page load.
+
+It is **non-fatal**. The document is an optimisation for a read-only page, so a
+listing that fails writes a WARNING and the run continues with the data in the
+snapshot regardless; the page falls back to its own walk. Written to a temp file
+in the destination directory and renamed, so a reader polling mid-write never
+sees half a document.
+
+Three things keep it honest, and `deploy/coverage-manifest.jq` is the third:
+
+- it is built from the snapshot that was just taken (the `snapshots --tag
+  run:<id>` response supplies the id, short id and time, so the three fields
+  cannot disagree);
+- it lives in `$BASE/coverage`, which `deploy/exclude.txt` excludes — each
+  manifest would otherwise ride in the next snapshot, describing a snapshot that
+  is already superseded;
+- the filter hardcodes `/srv/datasets`, so the path is not a knob. A knob the
+  filter did not follow would publish "0 datasets" with no error.
+
+The dashboard repo carries an identical copy of the filter and a test for the
+rules it encodes (a dataset is a directory; an empty one is still a dataset; a
+file directly in `datasets/` is not). Edit both or neither.
+
 ### `MAX_SOURCE_GB`
 
 The source-size guard, in whole gigabytes, measured on `/srv` **with the exclude

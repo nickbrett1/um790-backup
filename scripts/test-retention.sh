@@ -41,6 +41,12 @@
 # phone at 03:31) — and both cost no backups. The alternative (a second script)
 # meant a second image build in CI for a few milliseconds of assertions, so the
 # header is wider than the filename rather than the pipeline being longer.
+#
+# SCOPE, extended again: §8 pins the coverage manifest `backup` publishes for the
+# dashboard's /coverage page — the filter's three rules, the argv of the one restic
+# call, and that a failed listing is non-fatal and leaves the previous document
+# alone. Same argument as §6/§7: the failure mode is invisible (the page shows
+# whatever the file says, including "nothing"), and it costs no backups.
 set -Eeuo pipefail
 IFS=$'\n\t'
 
@@ -1032,6 +1038,156 @@ if grep -q 'recorded failure reason for check' "$CAPRUN/out"; then
   pass "the reason is also in the log"
 else
   fail "the reason is not in the log"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. The coverage manifest — a document, not a decision, but the same shape of
+# risk as everything above: the dashboard reads it INSTEAD of walking the
+# repository, so a filter or a call that silently produces a well-formed document
+# with the wrong numbers is invisible at both ends. The page shows what it is
+# given. Hence: pin the three rules the filter encodes (a dataset is a directory,
+# empty directories are datasets too, a file directly in /srv/datasets is not),
+# pin the argv of the one restic call, and pin the promise that a failed listing
+# leaves the previous manifest alone rather than replacing it with an empty one.
+#
+# No restic, no repository: `restic_run` is stubbed and its argv recorded, and the
+# listing is a fixture.
+section "coverage manifest (restic stubbed)"
+
+COV=$TMP/cov
+mkdir -p "$COV"
+COVERAGE_MANIFEST_PATH=$COV/latest.json
+COVERAGE_MANIFEST_FILTER=$SELF_DIR/../deploy/coverage-manifest.jq
+[[ -f $COVERAGE_MANIFEST_FILTER ]] \
+  || { printf 'FATAL: cannot find %s\n' "$COVERAGE_MANIFEST_FILTER" >&2; exit 1; }
+
+# The listing restic would print for `/srv/datasets` in the snapshot, cut down to
+# the cases the filter has to get right: a dataset with two files, a NESTED file
+# (must count towards its top-level dataset, not one of its own), an empty dataset
+# directory (present with 0/0, not omitted), and a loose file directly in the root
+# (not a dataset).
+cat > "$COV/listing.ndjson" <<'EOF'
+{"message_type":"snapshot","struct_type":"snapshot"}
+{"message_type":"node","struct_type":"node","type":"dir","path":"/srv/datasets","name":"datasets"}
+{"message_type":"node","struct_type":"node","type":"dir","path":"/srv/datasets/databento","name":"databento"}
+{"message_type":"node","struct_type":"node","type":"file","path":"/srv/datasets/databento/a.parquet","name":"a.parquet","size":100}
+{"message_type":"node","struct_type":"node","type":"file","path":"/srv/datasets/databento/b.parquet","name":"b.parquet","size":50}
+{"message_type":"node","struct_type":"node","type":"dir","path":"/srv/datasets/empty","name":"empty"}
+{"message_type":"node","struct_type":"node","type":"dir","path":"/srv/datasets/nested","name":"nested"}
+{"message_type":"node","struct_type":"node","type":"file","path":"/srv/datasets/nested/deep/x.zip","name":"x.zip","size":3}
+{"message_type":"node","struct_type":"node","type":"file","path":"/srv/datasets/loose.txt","name":"loose.txt","size":9}
+EOF
+
+# cov_run <restic_rc> <filter-path> — runs the REAL write_coverage_manifest with
+# restic stubbed; prints the phase's output.
+cov_run() {
+  # COVERAGE_MANIFEST_FILTER is a LOCAL of this function rather than an
+  # assignment inside the subshell below. Assigning it in there is a real
+  # subshell modification of a variable the caller also reads, which shellcheck
+  # reports (SC2030/SC2031) — correctly: the caller would keep the old value.
+  local rrc=$1 COVERAGE_MANIFEST_FILTER=$2
+  : > "$COV/calls"
+  (
+    set +e
+    # shellcheck disable=SC2317  # called by the sourced function, not here
+    restic_run() {
+      # IFS is $'\n\t' in this file and in the runner, so "$*" would join on a
+      # newline; space it the way join_space does.
+      local IFS=' '
+      printf '%s\n' "$*" >> "$COV/calls"
+      (( rrc == 0 )) || return "$rrc"
+      cat "$COV/listing.ndjson"
+    }
+    write_coverage_manifest deadbeefcafe 2026-11-30T03:30:00Z deadbeef
+  ) 2>&1
+}
+
+# THE CONTROL. Everything below compares against this document, so it has to be
+# the real one: a filter that crashed would make the per-dataset cases "pass" by
+# comparing against nothing.
+rm -f "$COVERAGE_MANIFEST_PATH"
+rc=0
+out=$(cov_run 0 "$COVERAGE_MANIFEST_FILTER") || rc=$?
+eq "control: publishing a manifest succeeds" "$rc" "0"
+if [[ -f $COVERAGE_MANIFEST_PATH ]]; then
+  pass "control: the manifest was written"
+else
+  fail "control: no manifest written (output: $(printf '%s' "$out" | tr '\n' '|'))"
+fi
+eq "control: the document carries the snapshot it describes" \
+  "$(jq -r '[.version, .source, .snapshot.id, .snapshot.short_id, .snapshot.time] | join(" ")' "$COVERAGE_MANIFEST_PATH" 2>/dev/null)" \
+  "1 pipeline deadbeefcafe deadbeef 2026-11-30T03:30:00Z"
+
+# THE ONE CALL. `--recursive` with a POSITIONAL path is what makes this a subtree
+# walk of /srv/datasets; the colon form would walk the whole repository.
+eq "one restic call, ls --recursive --json <snap> /srv/datasets" \
+  "$(cat "$COV/calls")" \
+  "ls --recursive --json deadbeefcafe /srv/datasets"
+
+# THE THREE RULES, as the page would read them.
+eq "a dataset's items and bytes are their files and their sizes" \
+  "$(jq -c '.datasets[] | select(.name == "databento")' "$COVERAGE_MANIFEST_PATH")" \
+  '{"name":"databento","path":"/srv/datasets/databento","items":2,"bytes":150}'
+eq "a nested file counts towards its top-level dataset" \
+  "$(jq -c '.datasets[] | select(.name == "nested")' "$COVERAGE_MANIFEST_PATH")" \
+  '{"name":"nested","path":"/srv/datasets/nested","items":1,"bytes":3}'
+eq "an empty dataset is present with 0/0, not omitted" \
+  "$(jq -c '.datasets[] | select(.name == "empty")' "$COVERAGE_MANIFEST_PATH")" \
+  '{"name":"empty","path":"/srv/datasets/empty","items":0,"bytes":0}'
+eq "a file directly in /srv/datasets is not a dataset" \
+  "$(jq -r '[.datasets[].name] | join(",")' "$COVERAGE_MANIFEST_PATH")" \
+  "databento,empty,nested"
+eq "totals are the sum over datasets" \
+  "$(jq -c '.totals' "$COVERAGE_MANIFEST_PATH")" \
+  '{"items":3,"bytes":153}'
+
+# ATOMICITY. The temp file is renamed into place, so the directory must hold the
+# manifest and nothing else: a leftover .latest.XXXXXX would be a partial document
+# that a future run never cleans up.
+eq "no temp files are left behind" \
+  "$(find "$COV" -maxdepth 1 -name '.latest.*' | grep -c . || true)" "0"
+
+# NON-FATAL, ALL THREE WAYS IT CAN GO WRONG. Each must return 0 and leave the
+# PREVIOUS manifest untouched - replacing it with a zeroed document would make the
+# page confidently state that nothing is backed up.
+printf '{"previous":true}\n' > "$COVERAGE_MANIFEST_PATH"
+rc=0
+out=$(cov_run 1 "$COVERAGE_MANIFEST_FILTER") || rc=$?
+eq "a failing restic ls is not fatal" "$rc" "0"
+eq "a failing restic ls keeps the previous manifest" \
+  "$(cat "$COVERAGE_MANIFEST_PATH")" '{"previous":true}'
+if [[ $out == *'WARNING'*'coverage manifest'* ]]; then
+  pass "a failing restic ls says so"
+else
+  fail "a failing restic ls was not reported (output: $(printf '%s' "$out" | tr '\n' '|'))"
+fi
+eq "a failed publish leaves no temp file" \
+  "$(find "$COV" -maxdepth 1 -name '.latest.*' | grep -c . || true)" "0"
+
+rc=0
+out=$(cov_run 0 "$COV/no-such-filter.jq") || rc=$?
+eq "a missing filter is not fatal" "$rc" "0"
+eq "a missing filter keeps the previous manifest" \
+  "$(cat "$COVERAGE_MANIFEST_PATH")" '{"previous":true}'
+if [[ $out == *'WARNING'*'filter'* ]]; then
+  pass "a missing filter says so"
+else
+  fail "a missing filter was not reported (output: $(printf '%s' "$out" | tr '\n' '|'))"
+fi
+
+# An unwritable destination (a path whose parent is a regular file) is the shape a
+# read-only or wrongly-mounted $BASE takes: the phase must still succeed.
+printf 'not a directory\n' > "$COV/blocker"
+rc=0
+out=$( (
+  COVERAGE_MANIFEST_PATH=$COV/blocker/latest.json
+  write_coverage_manifest deadbeefcafe 2026-11-30T03:30:00Z deadbeef
+) 2>&1 ) || rc=$?
+eq "an unwritable destination is not fatal" "$rc" "0"
+if [[ $out == *'WARNING'* ]]; then
+  pass "an unwritable destination says so"
+else
+  fail "an unwritable destination was not reported (output: $(printf '%s' "$out" | tr '\n' '|'))"
 fi
 
 # ---------------------------------------------------------------------------

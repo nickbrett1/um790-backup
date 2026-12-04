@@ -843,7 +843,12 @@ do_preflight() {
   rm -rf "$STAGE"
   install -d -m 0700 "$STAGE" "$STAGE/config" "$STAGE/sqlite" "$STAGE/pg" "$STAGE/.tmp"
 
-  printf '%s\n' "${DAG_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}" > "$STATE/run.lock"
+  local run_id
+  run_id=${DAG_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}
+  printf '%s\n' "$run_id" > "$STATE/run.lock"
+  # $STATE/cycle is run.lock's shadow: the same fact, in a file do_fail does not
+  # delete. See ensure_run_lock next to do_backup for why it has to exist.
+  printf '%s\n' "$run_id" > "$STATE/cycle"
   stamp > "$STATE/backup_start.epoch"
   log "preflight ok (run $(cat "$STATE/run.lock"), source ${src_gb}G after excludes, repo ${RESTIC_REPOSITORY})"
 }
@@ -965,7 +970,9 @@ do_dumps() {
     # provoking a writer, not by reading documentation. Do NOT replace this with a
     # plain copy: that would be a regression, not a simplification.
     #
-    # IT FAILS IN EXACTLY ONE REAL CASE, AND THE FAILURE IS NOT A LOCK.
+    # IT FAILS IN THREE CASES, AND ONLY ONE OF THEM IS A LOCK. This paragraph is
+    # the CANTOPEN one, which is the case that has a designed fallback. The other
+    # two - a genuine lock held by a writer, and the deadline - are covered below.
     # If a database is WAL-mode AND has no -wal file at dump time, SQLite must
     # enter WAL mode properly, which means CREATE the -shm file. /srv is mounted
     # :ro, so that open gets EROFS and SQLite reports
@@ -982,8 +989,42 @@ do_dumps() {
     # on the last clean close, so at 03:00 there is nothing to read. The other five
     # keep a persistent connection, keep a live -wal, and never reach this branch -
     # which is why their success is not evidence that mailroom is fine.
+    # THE COPY IS TAKEN UNDER A PINNED READ SNAPSHOT, AND THAT IS THE LOAD-BEARING
+    # PART OF THIS ENTRY. Measured on 2026-12-04 against the live 9.4G phoenix.db:
+    #
+    #     .backup alone                       -> the 900s deadline, on every attempt
+    #     .backup inside a read transaction   -> 17s in-container, integrity_check ok
+    #
+    # WHY. sqlite3_backup_step is not a snapshot copy: if the SOURCE is modified
+    # while the copy runs, the backup RESTARTS from the beginning. A tracing
+    # database with a writer on every request therefore livelocks - not because
+    # anything is locked, and not because the file is too big, but because the
+    # copy can never outrun the writes. phoenix reached the deadline on 2026-12-02
+    # and on all three attempts of 2026-12-04 while the fallback produced the same
+    # 9G in 10-15s, which is how a livelock was distinguished from slowness.
+    #
+    # A read transaction fixes it at the source: BEGIN plus one read pins this
+    # connection's snapshot, so the database the backup sees stops changing even
+    # though the file keeps being written. Inside the transaction the source is
+    # immutable, so there is nothing to restart. The SELECT is not decoration - a
+    # deferred BEGIN alone takes no lock and establishes no snapshot; the first
+    # read does.
+    #
+    # -bail IS DEFENSIVE, NOT THE MECHANISM. Measured on 2026-12-04: this CLI
+    # already stops processing the remaining arguments after a failing statement,
+    # with or without -bail, so a failed BEGIN/SELECT cannot fall through to an
+    # unpinned `.backup`. -bail states the requirement rather than relying on that
+    # behaviour, because "an error aborts the copy" is the property this entry
+    # needs, not a coincidence of the shell.
+    #
+    # WHAT IT COSTS: the snapshot holds the WAL open, so a checkpoint cannot reset
+    # it while the copy runs. At 17s for 9.4G that is noise. It would matter only
+    # for a database taking minutes, which is the case this replaces.
     started=$(stamp)
-    if timeout "$SQLITE_BACKUP_TIMEOUT" sqlite3 "$dbpath" ".backup '${tmp}'" 2>"$STAGE/.tmp/${name}.err"; then
+    if timeout "$SQLITE_BACKUP_TIMEOUT" sqlite3 -bail "$dbpath" \
+         "BEGIN; SELECT count(*) FROM sqlite_master;" \
+         ".backup '${tmp}'" \
+         "COMMIT;" 2>"$STAGE/.tmp/${name}.err"; then
       rm -f "$STAGE/.tmp/${name}.err"
     else
       rc=$?
@@ -993,7 +1034,7 @@ do_dumps() {
       # truth is "this database would not hold still long enough for the online
       # copy" - and the fallback below handles exactly that case.
       if (( rc == 124 )); then
-        log "WARNING: ${name}: .backup hit the ${SQLITE_BACKUP_TIMEOUT}s deadline against the live database (locked or changing); using the staged copy"
+        log "WARNING: ${name}: .backup hit the ${SQLITE_BACKUP_TIMEOUT}s deadline (the read snapshot could not be pinned, or the copy stalled); using the staged copy"
       fi
       # FALLBACK: copy main + -wal into writable staging, then dump the copy.
       #
@@ -1022,15 +1063,16 @@ do_dumps() {
       # is only reached for a database that was unopenable read-only, which in
       # practice means no -wal, which means no checkpoint in flight.
       #
-      # THAT MITIGATION IS WEAKER THAN IT WAS, and the deadline above is why. When
-      # this branch was only reachable through CANTOPEN, "no -wal at dump time" was
-      # the usual state and no checkpoint could be in flight. A timeout can also
-      # land here WITH a live -wal - i.e. with a writer attached and a checkpoint
-      # possible - so the torn-copy risk is now reachable too, not just theoretical.
-      # It is still the better failure: integrity_check runs on the dumped copy
-      # below, and a torn copy that passes it was indistinguishable from a good one
-      # under the old code anyway. What the deadline buys is bounded time, and what
-      # it costs is stated here rather than discovered later.
+      # THIS BRANCH IS NOW THE EXCEPTION, NOT THE NIGHTLY PATH. With the snapshot
+      # pin above, a live writer no longer reaches it - between 2026-12-02 and that
+      # fix it was reached every night, and the fallback was carrying the run. What
+      # is left is CANTOPEN and a genuine lock, both of which mean the file is not
+      # being written, i.e. exactly the case this copy was designed for.
+      #
+      # THE RESIDUAL RISK IS UNCHANGED AND STILL STATED: the copy is not atomic. A
+      # checkpoint landing between the two cps can still tear it, and integrity_check
+      # below is the only thing between a torn copy and a snapshot that claims to be
+      # one. It is still the better failure than no dump.
       local cpdir=$STAGE/.tmp/${name}.src
       rm -rf "$cpdir"
       install -d -m 0700 "$cpdir"
@@ -1162,6 +1204,35 @@ do_dumps() {
 # ---------------------------------------------------------------------------
 # backup
 # ---------------------------------------------------------------------------
+# THE RUN LOCK IS A SENTINEL, AND A RETRY USED TO DESTROY IT. do_fail deletes
+# $STATE/run.lock, and Dagu retries the FAILED STEP rather than the run, so
+# preflight - the only writer of that file - does not run again. Measured on
+# 2026-12-04 (attempt de43eb): dumps finished clean at 10:25:26, and backup died
+# one second later with "no run.lock — preflight did not run in this cycle". The
+# run's own recovery path therefore could not produce a snapshot at all, and both
+# configured retries were decoration.
+#
+# The fix is NOT to keep the lock on failure: it is the "a run is in flight"
+# marker, and that run did end. $STATE/cycle is a second, non-authoritative copy
+# of the same fact - written by preflight, deleted by nothing - that a retried
+# phase may re-assert the lock from. It is keyed on DAG_RUN_ID, so a phase of a
+# NEW run cannot adopt the previous run's staging, and a hand invocation with no
+# DAG_RUN_ID has no key and is refused.
+#
+# $STATE is excluded from the snapshot, so this adds no file to the backup set.
+ensure_run_lock() {
+  [[ -f $STATE/run.lock ]] && return 0
+  local expected current
+  expected=${DAG_RUN_ID:-}
+  current=$(cat "$STATE/cycle" 2>/dev/null || true)
+  if [[ -z $expected || $current != "$expected" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$expected" > "$STATE/run.lock"
+  log "run.lock re-asserted for run ${expected} — retried phase, preflight did not re-run"
+  return 0
+}
+
 do_backup() {
   if [[ $DRY_RUN == 1 ]]; then
     log "dry-run: would 'restic backup /srv ${STAGE}' with --exclude-file=${EXCLUDES}"
@@ -1181,7 +1252,7 @@ do_backup() {
   # because they catch a different failure (a phase that did not run at all) early,
   # but the claim they support is only "the phase ran", not "the data is backed up".
   # assert_snapshot_contents below is what supports the latter.
-  [[ -f $STATE/run.lock ]] || die "no run.lock — preflight did not run in this cycle"
+  ensure_run_lock || die "no run.lock for this run — preflight did not run in this cycle"
   [[ -f $STAGE/config/containers.txt ]] || die "no container config staged — the config phase did not run"
   local pg sqlite
   pg=$(find "$STAGE/pg" -name '*.dump' -type f 2>/dev/null | grep -c . || true)

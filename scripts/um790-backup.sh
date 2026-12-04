@@ -1069,18 +1069,41 @@ do_dumps() {
       # is left is CANTOPEN and a genuine lock, both of which mean the file is not
       # being written, i.e. exactly the case this copy was designed for.
       #
-      # THE RESIDUAL RISK IS UNCHANGED AND STILL STATED: the copy is not atomic. A
-      # checkpoint landing between the two cps can still tear it, and integrity_check
-      # below is the only thing between a torn copy and a snapshot that claims to be
-      # one. It is still the better failure than no dump.
+      # THE COPY IS NOT ATOMIC, SO IT IS RETRIED AND VERIFIED IN PLACE. A
+      # checkpoint landing between the two cps can tear the pair. Before
+      # 2026-12-04 the only thing between a torn pair and a snapshot was the
+      # integrity_check on the final VACUUM output, and when that failed the
+      # whole run died - which is exactly what happened on two of three
+      # attempts that night (`phoenix: dumped copy fails integrity_check`).
+      # A torn read is transient and a retry is cheap next to a lost night, so
+      # the pair is now checked HERE, before the dump, and re-taken if torn.
+      # Pointless for the no-wal case (a single cp of a quiescent file), which
+      # passes on the first attempt and costs one extra integrity_check.
       local cpdir=$STAGE/.tmp/${name}.src
-      rm -rf "$cpdir"
-      install -d -m 0700 "$cpdir"
-      cp -p "$dbpath" "$cpdir/${name}.db" \
-        || die "${name}: .backup failed ($(tail -n1 "$STAGE/.tmp/${name}.err" 2>/dev/null)) and cp of the main file failed too"
+      local attempt staged_ok=0
+      for attempt in 1 2 3; do
+        rm -rf "$cpdir"
+        install -d -m 0700 "$cpdir"
+        cp -p "$dbpath" "$cpdir/${name}.db" \
+          || die "${name}: .backup failed ($(tail -n1 "$STAGE/.tmp/${name}.err" 2>/dev/null)) and cp of the main file failed too"
+        if [[ -f ${dbpath}-wal ]]; then
+          cp -p "${dbpath}-wal" "$cpdir/${name}.db-wal" \
+            || die "${name}: cp of ${dbpath}-wal failed"
+        fi
+        # Opened WRITABLE on purpose: SQLite replays the copied -wal into the
+        # copy and integrity_check sees main+wal as one database, i.e. it checks
+        # the pair as it will actually be dumped. -bail so a SQLITE_CORRUPT
+        # surfaces as a non-zero exit rather than a printed complaint.
+        if sqlite3 -bail "$cpdir/${name}.db" 'PRAGMA integrity_check;' 2>/dev/null \
+             | grep -qx ok; then
+          staged_ok=1
+          break
+        fi
+        log "WARNING: ${name}: staged main+wal pair is torn (attempt ${attempt}/3); copying again"
+        sleep 2
+      done
+      (( staged_ok == 1 )) || die "${name}: could not take a consistent staged copy in 3 attempts; the live file is being written too hard to copy non-atomically"
       if [[ -f ${dbpath}-wal ]]; then
-        cp -p "${dbpath}-wal" "$cpdir/${name}.db-wal" \
-          || die "${name}: cp of ${dbpath}-wal failed"
         log "WARNING: ${name}: .backup failed; falling back to a staged copy INCLUDING -wal (uncheckpointed commits preserved)"
       else
         log "WARNING: ${name}: .backup failed and no -wal exists at dump time; falling back to a staged copy of the quiescent main file"

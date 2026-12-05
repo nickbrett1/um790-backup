@@ -45,22 +45,30 @@ RUN set -eu \
     && bash /tmp/antigravity-install.sh \
     && rm -f /tmp/antigravity-install.sh \
     && mkdir -p "$HOME/.local/bin"
+# Install the goose CLI.
+#
+# Do NOT assume the newest release carries the CLI binary. The release named by
+# /releases/latest can be published before (or without) its CLI tarballs - e.g.
+# v1.62.0 shipped only goose-acp-* assets, so a hardcoded
+# .../download/v1.62.0/goose-<arch>-unknown-linux-gnu.tar.bz2 returned 404 and
+# failed the whole image build. Probe the newest tag first, then fall back to
+# the movable `stable` tag, which always points at a release with CLI binaries.
 RUN GOOSE_ARCH="$(uname -m | sed 's/arm64/aarch64/')" \
-    && GOOSE_TAG="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://api.github.com/repos/aaif-goose/goose/releases/latest | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p')" \
-    && if [ -z "$GOOSE_TAG" ]; then echo "WARN: could not resolve latest goose tag; falling back to 'stable' release"; GOOSE_TAG=stable; fi \
-    && GOOSE_URL="https://github.com/aaif-goose/goose/releases/download/${GOOSE_TAG}/goose-${GOOSE_ARCH}-unknown-linux-gnu.tar.bz2" \
-    && echo "Downloading goose ${GOOSE_TAG} (${GOOSE_ARCH})..." \
-    && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/goose.tar.bz2 "$GOOSE_URL" \
+    && GOOSE_ASSET="goose-${GOOSE_ARCH}-unknown-linux-gnu.tar.bz2" \
+    && GOOSE_TAG="$(curl -fsSL --retry 3 --retry-all-errors --retry-delay 3 https://api.github.com/repos/aaif-goose/goose/releases/latest | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p' || true)" \
+    && if [ -z "$GOOSE_TAG" ]; then echo "WARN: could not resolve latest goose tag; using 'stable'"; fi \
+    && rm -f /tmp/goose.tar.bz2 \
+    && for TAG in ${GOOSE_TAG:-} stable; do echo "Trying goose ${TAG} (${GOOSE_ARCH})..."; if curl -fsSL --retry 2 --retry-all-errors --retry-delay 2 -o /tmp/goose.tar.bz2 "https://github.com/aaif-goose/goose/releases/download/${TAG}/${GOOSE_ASSET}"; then GOOSE_TAG="$TAG"; break; fi; echo "WARN: ${TAG} has no ${GOOSE_ASSET}; trying the next tag"; done \
+    && [ -s /tmp/goose.tar.bz2 ] || { echo "ERROR: no goose release provides ${GOOSE_ASSET}"; exit 1; } \
+    && echo "Installing goose ${GOOSE_TAG} (${GOOSE_ARCH})..." \
     && mkdir -p /tmp/goose-extract \
     && tar -xjf /tmp/goose.tar.bz2 -C /tmp/goose-extract \
     && install -m 0755 /tmp/goose-extract/goose "$HOME/.local/bin/goose" \
     && GOOSE_MIN_VERSION=1.53 \
     && GOOSE_INSTALLED_VERSION="$("$HOME/.local/bin/goose" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)" \
     && echo "Installed goose ${GOOSE_INSTALLED_VERSION:-unknown} (minimum ${GOOSE_MIN_VERSION})" \
-    && if [ -z "$GOOSE_INSTALLED_VERSION" ] \
-         || [ "$(printf '%s\n%s\n' "$GOOSE_MIN_VERSION" "$GOOSE_INSTALLED_VERSION" | sort -V | head -n1)" != "$GOOSE_MIN_VERSION" ]; then \
-         echo "ERROR: goose ${GOOSE_INSTALLED_VERSION:-unknown} is older than ${GOOSE_MIN_VERSION}, the first release with in-turn auto-compaction. Auto-compaction needs goose >= ${GOOSE_MIN_VERSION} AND GOOSE_STATE_MACHINE=1; fix the goose source release before building." >&2; exit 1; \
-       fi \
+    && if [ -z "$GOOSE_INSTALLED_VERSION" ] || [ "$(printf '%s\n%s\n' "$GOOSE_MIN_VERSION" "$GOOSE_INSTALLED_VERSION" | sort -V | head -n1)" != "$GOOSE_MIN_VERSION" ]; then echo "ERROR: goose ${GOOSE_INSTALLED_VERSION:-unknown} is older than ${GOOSE_MIN_VERSION}, the first release with in-turn auto-compaction. Auto-compaction needs goose >= ${GOOSE_MIN_VERSION} AND GOOSE_STATE_MACHINE=1; fix the goose source release before building." >&2; exit 1; fi \
+    && "$HOME/.local/bin/goose" --version \
     && rm -rf /tmp/goose.tar.bz2 /tmp/goose-extract
 
 # Put the locally installed tools on PATH for the non-root user

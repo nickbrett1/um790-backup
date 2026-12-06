@@ -12,7 +12,7 @@ steps:
   - label: ":shield: Secret scan (gitleaks, full history)"
     key: secret_scan_gitleaks
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     command: |
       bash scripts/install-gitleaks.sh
       "$$HOME/.local/bin/gitleaks" git --redact --verbose .
@@ -20,14 +20,14 @@ steps:
   - label: ":hammer: Build and test (shell)"
     key: build
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     plugins:
       - docker#v5.13.0:
           image: "debian:bookworm-slim"
-          # The fleet is Apple silicon. Without this, docker resolves a
-          # multi-arch tag to linux/amd64 and runs the whole step emulated (with
-          # a warning, and native modules built for the wrong architecture).
-          platform: linux/arm64
+          # The fleet is x86_64. Without this, docker may resolve a multi-arch
+          # tag to linux/arm64 and run the whole step under QEMU (with a
+          # warning, and native modules built for the wrong architecture).
+          platform: linux/amd64
           workdir: /workdir
     commands:
       - apt-get update && apt-get install -y --no-install-recommends shellcheck
@@ -38,7 +38,7 @@ steps:
     depends_on:
       - build
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       SMOKE_IMAGE: um790-backup-smoke
     commands:
@@ -74,7 +74,7 @@ steps:
     depends_on:
       - build
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       TEST_IMAGE: um790-backup-retention
     commands:
@@ -105,7 +105,7 @@ steps:
       - retention_tests
     if: build.branch == "main"
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       IMAGE: ghcr.io/nickbrett1/um790-backup
       CACHE_REF: ghcr.io/nickbrett1/um790-backup:buildcache
@@ -214,11 +214,11 @@ steps:
     # rather than only the one it wanted.
     if: build.branch == "main"
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     plugins:
       - docker#v5.13.0:
           image: "debian:bookworm-slim"
-          platform: linux/arm64
+          platform: linux/amd64
           workdir: /workdir
           # Only these reach the container. A step-level env: value does not get
           # through the docker plugin unless it is named here.

@@ -1115,7 +1115,13 @@ do_dumps() {
       log "${name}: staged-copy fallback succeeded"
     fi
 
-    sqlite3 "$tmp" "VACUUM INTO '${out}'" || die "${name}: VACUUM INTO failed"
+    # The sqlite3 version is in the message because VACUUM INTO re-parses the
+    # schema, and a schema written by a newer application can use SQL functions
+    # this binary does not have - "no such function: OCTET_LENGTH" on msgvault
+    # (2026-12-17, SQLite 3.40.1 vs a 3.43+ schema) looked like a database fault
+    # until the version was checked.
+    sqlite3 "$tmp" "VACUUM INTO '${out}'" \
+      || die "${name}: VACUUM INTO failed (sqlite3 $(sqlite3 --version | awk '{print $1}'))"
     sqlite3 "$out" 'PRAGMA integrity_check;' | grep -qx ok \
       || die "${name}: dumped copy fails integrity_check"
     sz=$(stat -c %s "$out")

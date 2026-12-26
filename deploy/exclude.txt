@@ -202,6 +202,68 @@
 /srv/docker/miniflux/db
 /srv/docker/miniflux-explore/db
 
+# The raw live SQLite databases, same substitution as the Postgres directories
+# above: the dumps phase produces the consistent copy (`.backup` under a read
+# transaction, then VACUUM INTO + integrity_check) in $STAGE/sqlite/, and that
+# is the restore path (/srv/RESTORE.md). The live file beside it is not safe to
+# trust - a raw copy of a WAL-mode database can be mid-transaction - and keeping
+# it as well stores the same data twice.
+#
+# Until this block existed BOTH copies reached the NAS. The 2026-12-25 -> 26
+# snapshot diff showed phoenix.db 13.85G raw + 13.47G dump, msgvault.db 8.58G
+# raw + 8.53G dump, vectors.db 1.13G + 1.13G, pihole-FTL 0.48G + 0.46G,
+# webui.db 0.41G + 0.28G, mailroom.db 0.31G + 0.31G: ~25G raw and ~24G dump
+# re-uploaded every night, about half the nightly churn. Excluding the raw files
+# was recorded as an optional step on 2026-10-22
+# (infra/um790/um790-backup-setup-overview.md, step 6) and never done.
+#
+# THESE PATHS ARE SQLITE_DBS IN scripts/um790-backup.sh, and must be kept in
+# step with it: a database added there and not here is dumped AND copied raw
+# again, and one removed there and not here would be neither dumped nor backed
+# up. The -wal and -shm siblings are parts of the same live file and go with it.
+# STATIC_SQLITE files (frozen copies under backups/) are NOT listed and stay in
+# the backup verbatim.
+#
+# Excluding these does not trip the dumps phase's drift guard: its /srv scan
+# runs through this same exclude list, so excluded databases are pruned from the
+# scan. The entries in SQLITE_DBS remain the record that they are covered.
+/srv/appdata/msgvault/msgvault.db
+/srv/appdata/msgvault/msgvault.db-wal
+/srv/appdata/msgvault/msgvault.db-shm
+/srv/appdata/msgvault/vectors.db
+/srv/appdata/msgvault/vectors.db-wal
+/srv/appdata/msgvault/vectors.db-shm
+/srv/appdata/reader/vg-books/reader.db
+/srv/appdata/reader/vg-books/reader.db-wal
+/srv/appdata/reader/vg-books/reader.db-shm
+/srv/appdata/data-download/data-download.db
+/srv/appdata/data-download/data-download.db-wal
+/srv/appdata/data-download/data-download.db-shm
+/srv/docker/phoenix/data/phoenix.db
+/srv/docker/phoenix/data/phoenix.db-wal
+/srv/docker/phoenix/data/phoenix.db-shm
+/srv/docker/open-webui/data/webui.db
+/srv/docker/open-webui/data/webui.db-wal
+/srv/docker/open-webui/data/webui.db-shm
+/srv/docker/pihole/config/pihole-FTL.db
+/srv/docker/pihole/config/pihole-FTL.db-wal
+/srv/docker/pihole/config/pihole-FTL.db-shm
+/srv/docker/game-catalog/data/mailroom.db
+/srv/docker/game-catalog/data/mailroom.db-wal
+/srv/docker/game-catalog/data/mailroom.db-shm
+/srv/docker/game-catalog/data/dagster/history/runs/index.db
+/srv/docker/game-catalog/data/dagster/history/runs/index.db-wal
+/srv/docker/game-catalog/data/dagster/history/runs/index.db-shm
+/srv/docker/potato/project/project.sqlite
+/srv/docker/potato/project/project.sqlite-wal
+/srv/docker/potato/project/project.sqlite-shm
+/srv/docker/n8n/data/database.sqlite
+/srv/docker/n8n/data/database.sqlite-wal
+/srv/docker/n8n/data/database.sqlite-shm
+/srv/docker/vikunja/db/vikunja.db
+/srv/docker/vikunja/db/vikunja.db-wal
+/srv/docker/vikunja/db/vikunja.db-shm
+
 # Caches and logs: rebuildable, and noisy in the snapshot diff.
 /srv/docker/open-webui/terminal-data
 /srv/docker/open-webui/data/cache

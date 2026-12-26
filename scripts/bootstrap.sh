@@ -201,8 +201,9 @@ Every snapshot contains:
   definitions are recoverable; container secrets come from Doppler.
 
 Excluded on purpose (do not go looking for them): Postgres data directories,
-caches, logs, Dagu run state, and `/srv/.um790-backup` itself. Every excluded
-database is covered by a dump instead.
+the raw live SQLite files named in `deploy/exclude.txt`, caches, logs, Dagu run
+state, and `/srv/.um790-backup` itself. Every excluded database is covered by a
+dump instead.
 
 ## Before you start
 
@@ -259,9 +260,26 @@ ls /srv/.um790-backup/restore/srv
 
 ## 3. Restore one file or one directory
 
+For a SQLite database, restore the **staged dump**, not the live path: the live
+files are excluded from snapshots taken from 2026-12-26 onwards (the dumps
+phase already holds a consistent copy under `staging/sqlite/`).
+
 ```bash
-rb restore "$SNAPSHOT" --target /tmp/one --include /srv/msgvault/msgvault.db
+rb restore "$SNAPSHOT" --target /tmp/one \
+  --include /srv/.um790-backup/staging/sqlite/msgvault.db
 ```
+
+For anything else under `/srv`, the path in the snapshot is the path on the
+host:
+
+```bash
+rb restore "$SNAPSHOT" --target /tmp/one --include /srv/datasets
+```
+
+Snapshots taken before 2026-12-26 still contain the raw live SQLite files
+(`/srv/appdata/msgvault/msgvault.db` and the rest of the `SQLITE_DBS` list), so
+an older snapshot can be restored by its live path - but the staged copy is the
+one that is guaranteed consistent, so prefer it.
 
 ## 4. SQLite databases
 

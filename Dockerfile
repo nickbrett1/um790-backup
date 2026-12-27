@@ -103,13 +103,14 @@ RUN chmod +x /usr/local/bin/install-restic.sh \
 
 COPY . .
 
-# preflight installs /app/deploy/exclude.txt into the state mount and refuses to
-# run without it, so an image missing that file can only fail - at 02:00, on the
-# host, under a taken lock. Assert it here instead, where the build goes red and
+# preflight installs the per-profile exclude list (deploy/exclude.txt for ryzen,
+# deploy/exclude.hub.txt for hub) into the state mount and refuses to run without
+# it, so an image missing either file can only fail - at 02:00, on the host,
+# under a taken lock. Assert both here instead, where the build goes red and
 # nobody has to be woken up. `-s` not `-e`: an empty exclude list would otherwise
 # pass and silently back up every Postgres data directory on /srv.
-RUN test -s deploy/exclude.txt \
-    || { echo "FATAL: deploy/exclude.txt missing or empty - preflight would refuse to run" >&2; exit 1; }
+RUN test -s deploy/exclude.txt && test -s deploy/exclude.hub.txt \
+    || { echo "FATAL: a deploy/exclude*.txt exclude list is missing or empty - preflight would refuse to run" >&2; exit 1; }
 
 # The TZ above is a decision the backup depends on, so prove it in the build
 # rather than trusting the ENV line. If a future base image or apt layer changes

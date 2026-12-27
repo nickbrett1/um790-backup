@@ -115,6 +115,26 @@ nothing, and the mailroom WAL/`CANTOPEN` fallback) lived in code no test
 executes. Treat a hand-run against a database in the failing state as the test,
 not a formality.
 
+### Host profiles (`BACKUP_PROFILE`)
+
+One image backs up two hosts. `BACKUP_PROFILE` selects which host's backup set a
+run represents: `ryzen` (the default; every default and behaviour unchanged) or
+`hub`. Any other value fails validation immediately. The profile chooses:
+
+- which Postgres containers (`PG_CONTAINERS`), SQLite databases (`SQLITE_DBS`)
+  and frozen-copy exemptions (`STATIC_SQLITE`) the `config`/`dumps`/`backup`
+  phases expect — the hub's databases are all under `/srv/docker`;
+- which exclude list preflight installs into `/srv/.um790-backup/exclude.txt`:
+  `deploy/exclude.txt` for `ryzen`, `deploy/exclude.hub.txt` for `hub`
+  (both are baked into the image; `EXCLUDES_SRC` overrides the source if
+  needed);
+- host-specific defaults: `EXPECTED_MIN_CONTAINERS` (60 on ryzen, 8 on hub),
+  and the restic `--host`/failure-message host name (`um790`/`ryzen` on ryzen,
+  `hub` on hub).
+
+Everything else — phases, guards, staging layout, snapshot readback — is shared.
+Pass `-e BACKUP_PROFILE=hub` (or `ryzen`) alongside the other variables in §3.
+
 ## 3. Run it
 
 Always run with `--rm` and pin the commit SHA: an immutable image is the only

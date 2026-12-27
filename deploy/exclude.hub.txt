@@ -1,0 +1,97 @@
+# Exclude list for the `hub` profile: `restic backup /srv`. One pattern per
+# line; blank lines and #-comments are ignored by restic. Installed to
+# /srv/.um790-backup/exclude.txt by the preflight phase when BACKUP_PROFILE=hub,
+# so edit this file - not the copy on the host, which is overwritten from the
+# image on every run. The ryzen host uses deploy/exclude.txt instead; the two
+# files share the same structure and rules.
+#
+# DO NOT EXCLUDE $BASE (/srv/.um790-backup) AS A WHOLE.
+#
+# Same reasoning as deploy/exclude.txt: do_backup runs
+#
+#     restic backup /srv "$STAGE"
+#
+# and restic drops an explicitly named path that falls beneath an excluded
+# ancestor. Exclude staging's SIBLINGS, never its parent:
+#
+#   state/         run.lock, *.epoch, last_success.json - runtime bookkeeping
+#   cache/         restic's local cache - rebuildable, and it churns per run
+#   ssh/           restic/NAS private keys - secrets, must never be snapshotted
+#   staging/.tmp/  dump scratch space; empty on success, but a failed run can
+#                  leave a multi-GB partial behind
+#
+# staging/config, staging/pg and staging/sqlite are deliberately NOT excluded:
+# they are the payload.
+/srv/.um790-backup/state
+/srv/.um790-backup/cache
+/srv/.um790-backup/ssh
+/srv/.um790-backup/staging/.tmp
+
+# Postgres data directories. The database contents are covered by pg_dump in
+# the dumps phase (PG_CONTAINERS); copying the raw cluster would be inconsistent
+# and far larger. Same substitution as ryzen's exclude list.
+#
+# litellm-db's cluster is the bind mount below. mcphub-postgres lives in the
+# named docker volume mcphub_pg_data, which is under /var/lib/docker and not
+# under this job's /srv target at all - the line is inert here but is kept as
+# the written record that the cluster is intentionally not part of the backup
+# set, and so it stays excluded if the volume is ever bind-mounted into /srv.
+/srv/docker/litellm/postgres_data
+/var/lib/docker/volumes/mcphub_pg_data
+
+# The raw live SQLite databases, same substitution as the Postgres directories
+# above: the dumps phase produces the consistent copy (`.backup` under a read
+# transaction, then VACUUM INTO + integrity_check) in $STAGE/sqlite/, and that
+# is the restore path (/srv/RESTORE.md). The live file beside it is not safe to
+# trust - a raw copy of a WAL-mode database can be mid-transaction - and keeping
+# it as well stores the same data twice.
+#
+# THESE PATHS ARE SQLITE_DBS IN scripts/um790-backup.sh (hub profile), and must
+# be kept in step with it: a database added there and not here is dumped AND
+# copied raw again, and one removed there and not here would be neither dumped
+# nor backed up. The -wal and -shm siblings are parts of the same live file and
+# go with it. STATIC_SQLITE files (frozen copies such as
+# /srv/docker/pihole/config/gravity_old.db) are NOT listed and stay in the
+# backup verbatim.
+#
+# Excluding these does not trip the dumps phase's drift guard: its /srv scan
+# runs through this same exclude list, so excluded databases are pruned from the
+# scan. The entries in SQLITE_DBS remain the record that they are covered.
+/srv/docker/open-webui/data/webui.db
+/srv/docker/open-webui/data/webui.db-wal
+/srv/docker/open-webui/data/webui.db-shm
+/srv/docker/phoenix/data/phoenix.db
+/srv/docker/phoenix/data/phoenix.db-wal
+/srv/docker/phoenix/data/phoenix.db-shm
+/srv/docker/pihole/config/pihole-FTL.db
+/srv/docker/pihole/config/pihole-FTL.db-wal
+/srv/docker/pihole/config/pihole-FTL.db-shm
+/srv/docker/openclaw/config/state/openclaw.sqlite
+/srv/docker/openclaw/config/state/openclaw.sqlite-wal
+/srv/docker/openclaw/config/state/openclaw.sqlite-shm
+/srv/docker/open-webui/data/vector_db/chroma.sqlite3
+/srv/docker/open-webui/data/vector_db/chroma.sqlite3-wal
+/srv/docker/open-webui/data/vector_db/chroma.sqlite3-shm
+
+# Dagu's own state. Its run history is not worth restoring and the logs churn
+# on every run. On the hub the whole data tree is Dagu's state.
+/srv/docker/dagu/data
+
+# Backups taken by a service itself, stored inside its own tree.
+# /srv/docker/litellm/backups is the litellm-db's own dump output: the dumps
+# phase already produces the consistent copy, so the local ones are redundant
+# and churn nightly.
+/srv/docker/litellm/backups
+
+# Caches: rebuildable, and noisy in the snapshot diff. The named litellm cache
+# is the one confirmed in the hub's /srv/docker tree; the basename globs catch
+# the same class anywhere else (Python bytecode, any bundled node_modules)
+# without depending on a directory that may not exist yet.
+/srv/docker/litellm/__pycache__
+**/__pycache__
+**/node_modules
+
+# Synology and macOS filesystem litter.
+**/.DS_Store
+**/@eaDir
+**/@SynoEAStream

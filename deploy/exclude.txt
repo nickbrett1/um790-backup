@@ -1,7 +1,9 @@
-# Exclude list for `restic backup /srv`. One pattern per line; blank lines and
-# #-comments are ignored by restic. Installed to /srv/.um790-backup/exclude.txt
-# by the preflight phase, so edit this file - not the copy on the host, which is
-# overwritten from the image on every run.
+# Exclude list for `restic backup /srv` on the `ryzen` host (the default
+# BACKUP_PROFILE). One pattern per line; blank lines and #-comments are ignored
+# by restic. Installed to /srv/.um790-backup/exclude.txt by the preflight phase,
+# so edit this file - not the copy on the host, which is overwritten from the
+# image on every run. The hub host uses its own per-profile file,
+# deploy/exclude.hub.txt; preflight installs the file matching BACKUP_PROFILE.
 #
 # DO NOT EXCLUDE $BASE (/srv/.um790-backup) AS A WHOLE.
 #

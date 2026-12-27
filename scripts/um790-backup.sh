@@ -23,6 +23,21 @@ IFS=$'\n\t'
 # ---------------------------------------------------------------------------
 # configuration (every value overridable; the defaults are the NAS facts)
 # ---------------------------------------------------------------------------
+# Which host's backup set this run represents. One image serves both hosts;
+# the profile selects the Postgres containers, SQLite databases, static-SQLite
+# exemptions, exclude list and a few host-specific defaults below. `ryzen` is
+# the default and keeps exactly the original behaviour; `hub` is the second
+# host, where every service lives under /srv/docker.
+BACKUP_PROFILE="${BACKUP_PROFILE:-ryzen}"
+case $BACKUP_PROFILE in
+  ryzen|hub) ;;
+  *)
+    printf '%s [validate] FATAL: BACKUP_PROFILE=%q is not one of: ryzen hub\n' \
+      "$(date -u +%FT%TZ)" "$BACKUP_PROFILE" >&2
+    exit 1
+    ;;
+esac
+
 # SSH to the NAS as a shell user, for the snapshot phase only. These are explicit
 # flags rather than ~/.ssh/config on purpose: inside a container there is no user
 # config, and a group-writable one is rejected outright by ssh (this bit us on the
@@ -61,9 +76,25 @@ CACHE="$BASE/cache"
 # next `docker pull`), while $BASE is the persistent mount that `backup` - a
 # different container - can actually read. The repo copy is the source of truth: it
 # is overwritten every run, so a hand-edited $EXCLUDES is not preserved. Edit
-# deploy/exclude.txt and let the image carry it.
-EXCLUDES_SRC="${EXCLUDES_SRC:-/app/deploy/exclude.txt}"
+# deploy/exclude.<profile>.txt and let the image carry it. The destination is
+# the same $BASE/exclude.txt for every profile - only the source in the image
+# differs, so every later phase and every operator script keeps one path.
+case $BACKUP_PROFILE in
+  ryzen) EXCLUDES_PROFILE_FILE="exclude.txt" ;;
+  hub)   EXCLUDES_PROFILE_FILE="exclude.hub.txt" ;;
+esac
+EXCLUDES_SRC="${EXCLUDES_SRC:-/app/deploy/${EXCLUDES_PROFILE_FILE}}"
 EXCLUDES="${EXCLUDES:-$BASE/exclude.txt}"
+
+# The restic host name attached to snapshots (and the name the failure messages
+# print). Kept as the ryzen defaults for the ryzen profile.
+if [[ $BACKUP_PROFILE == hub ]]; then
+  BACKUP_HOST="${BACKUP_HOST:-hub}"
+  FAILURE_HOST="${FAILURE_HOST:-hub}"
+else
+  BACKUP_HOST="${BACKUP_HOST:-um790}"
+  FAILURE_HOST="${FAILURE_HOST:-ryzen}"
+fi
 
 # ---------------------------------------------------------------------------
 # NAS snapshot retention
@@ -125,7 +156,13 @@ RESTIC_KEEP_ARGS=(--keep-daily 14 --keep-weekly 4 --keep-monthly 6)
 # does not page anyone, small enough that "the whole disk got mounted at /srv"
 # (hundreds of GB, and -xdev does not save you from a bind mount) still fails.
 MAX_SOURCE_GB="${MAX_SOURCE_GB:-70}"
-EXPECTED_MIN_CONTAINERS="${EXPECTED_MIN_CONTAINERS:-60}"
+# The container roster guard is a wrong-docker-context tripwire, so its floor is
+# per-host: ryzen runs ~60 containers, the hub a handful of services (~11).
+if [[ $BACKUP_PROFILE == hub ]]; then
+  EXPECTED_MIN_CONTAINERS="${EXPECTED_MIN_CONTAINERS:-8}"
+else
+  EXPECTED_MIN_CONTAINERS="${EXPECTED_MIN_CONTAINERS:-60}"
+fi
 CHECK_READ_SUBSET="${CHECK_READ_SUBSET:-10%}"    # weekly cadence, so 10% each run
 
 # How long `check` waits for a lock it did not create. `backup` has had
@@ -184,6 +221,9 @@ SQLITE_BACKUP_TIMEOUT="${SQLITE_BACKUP_TIMEOUT:-900}"
 # is a disabled, unconfigured skeleton), so these two databases are currently
 # UNBACKED UP until that is stood up; do not treat their absence from this list
 # as coverage.
+# The backup set is per-host: the two profiles below share every phase and
+# guard, and differ only in which databases and exclude file this host has.
+if [[ $BACKUP_PROFILE == ryzen ]]; then
 PG_CONTAINERS=(miniflux-db miniflux-explore-db)
 # Every SQLite database that restic would otherwise copy as a RAW LIVE FILE.
 #
@@ -324,6 +364,32 @@ SQLITE_DBS=(
 STATIC_SQLITE=(
   "/srv/docker/game-catalog/backups/mailroom_pre_*.db"
 )
+else
+# --- hub profile ------------------------------------------------------------
+# Every service on the hub lives under /srv/docker. The two Postgres clusters
+# were migrated here from ryzen on 2026-12-26 (see the note above); mcphub's
+# data is a named docker volume (excluded in deploy/exclude.hub.txt), litellm's
+# is the bind mount below.
+PG_CONTAINERS=(litellm-db mcphub-postgres)
+
+# Live SQLite databases on the hub. Same contract as ryzen: an entry here is a
+# hard failure if the file is absent, and its raw file is excluded in
+# deploy/exclude.hub.txt (with its -wal/-shm siblings) so restic never copies it
+# mid-transaction.
+SQLITE_DBS=(
+  "/srv/docker/open-webui/data/webui.db|open-webui"
+  "/srv/docker/phoenix/data/phoenix.db|phoenix"
+  "/srv/docker/pihole/config/pihole-FTL.db|pihole-ftl"
+  "/srv/docker/openclaw/config/state/openclaw.sqlite|openclaw"
+  "/srv/docker/open-webui/data/vector_db/chroma.sqlite3|open-webui-chroma"
+)
+
+# Frozen pre-migration copy kept verbatim (NOT excluded): the pihole gravity
+# database before an upgrade. Same reasoning as ryzen's STATIC_SQLITE.
+STATIC_SQLITE=(
+  "/srv/docker/pihole/config/gravity_old.db"
+)
+fi
 
 # The exemption's whole justification is "nothing is writing to it", and that can
 # stop being true. A file rewritten inside this window is reported, because restic
@@ -800,7 +866,7 @@ do_preflight() {
   # `backup` hard-fails when $EXCLUDES is absent, and this is what guarantees it is
   # present in THAT container: $BASE is the one path both containers share.
   [[ -f $EXCLUDES_SRC ]] \
-    || die "exclude list ${EXCLUDES_SRC} missing from the image — deploy/exclude.txt was not COPYed in"
+    || die "exclude list ${EXCLUDES_SRC} missing from the image — deploy/${EXCLUDES_PROFILE_FILE} was not COPYed in"
   [[ -s $EXCLUDES_SRC ]] \
     || die "exclude list ${EXCLUDES_SRC} is empty — refusing to run with no excludes"
   install -m 0644 "$EXCLUDES_SRC" "$EXCLUDES" \
@@ -1300,7 +1366,7 @@ ensure_run_lock() {
 do_backup() {
   if [[ $DRY_RUN == 1 ]]; then
     log "dry-run: would 'restic backup /srv ${STAGE}' with --exclude-file=${EXCLUDES}"
-    log "dry-run: tags um790,run:<id>, --host um790, --retry-lock 5m"
+    log "dry-run: tags um790,run:<id>, --host ${BACKUP_HOST}, --retry-lock 5m"
     log "dry-run: then would read the snapshot back and assert the staged payload is IN it"
     return 0
   fi
@@ -1339,7 +1405,7 @@ do_backup() {
   restic_run backup /srv "$STAGE" \
     --exclude-file="$EXCLUDES" \
     --tag um790 --tag "run:${run_id}" \
-    --host um790 \
+    --host "$BACKUP_HOST" \
     --retry-lock 5m \
     || die "restic backup failed"
 
@@ -1965,11 +2031,11 @@ failure_body() { # phase reason run-id
   # 1. WHAT JOB — named as the restic backup of /srv on ryzen, because "um790
   #    backup" alone is one of several jobs on this host.
   if [[ -n $desc ]]; then
-    printf 'restic backup of /srv on ryzen — %s failed' "$desc"
+    printf 'restic backup of /srv on %s — %s failed' "$FAILURE_HOST" "$desc"
   elif phase_named "$where"; then
-    printf 'restic backup of /srv on ryzen — %s failed' "$where"
+    printf 'restic backup of /srv on %s — %s failed' "$FAILURE_HOST" "$where"
   else
-    printf 'restic backup of /srv on ryzen — failed'
+    printf 'restic backup of /srv on %s — failed' "$FAILURE_HOST"
   fi
   # 2. WHY — the failing tool's own words. The highest-value line, and the one
   #    the 2026-10-31 message did not carry.
@@ -2012,6 +2078,7 @@ main() {
     log "validate-only: argv contract ok; phases = preflight config dumps backup check snapshot prune status fail"
     log "validate-only: repository=${RESTIC_REPOSITORY}"
     log "validate-only: staging=${STAGE} state=${STATE}"
+    log "validate-only: profile=${BACKUP_PROFILE} host=${BACKUP_HOST} pg_containers=${PG_CONTAINERS[*]} sqlite_dbs=${#SQLITE_DBS[@]}"
     log "validate-only: excludes=${EXCLUDES} (from ${EXCLUDES_SRC})"
     log "validate-only: retention=${SNAPSHOT_RETENTION_DAYS}d (${SNAPSHOT_RETENTION_WEEKS} weeks)"
     log "validate-only: keep policy=$(join_space "${RESTIC_KEEP_ARGS[@]}")"

@@ -1757,7 +1757,7 @@ EOF
   # lock released BEFORE the notification is attempted, so a notifier outage can
   # only cost the message - it can never withhold the heartbeat or block the next
   # run on a stale lock.
-  notify default "um790 backup OK" "${containers} containers, ${pg} pg + ${sqlite} sqlite dumps, $(numfmt --to=iec "$bytes"), $(human_duration "$duration")"
+  notify default "${BACKUP_HOST} backup OK" "${containers} containers, ${pg} pg + ${sqlite} sqlite dumps, $(numfmt --to=iec "$bytes"), $(human_duration "$duration")"
   log "status written (${snapshots} snapshots, ${containers} containers, ${pg} pg + ${sqlite} sqlite dumps, ${bytes}B, ${duration}s)"
 }
 
@@ -2014,10 +2014,12 @@ phase_named() { # phase
 }
 
 failure_title() { # phase
+  # The host comes first so a phone screen tells ryzen from the hub at a glance:
+  # both profiles share one ntfy topic.
   if phase_named "${1:-}"; then
-    printf 'um790 backup FAILED: %s\n' "$1"
+    printf '%s backup FAILED: %s\n' "$BACKUP_HOST" "$1"
   else
-    printf 'um790 backup FAILED\n'
+    printf '%s backup FAILED\n' "$BACKUP_HOST"
   fi
 }
 

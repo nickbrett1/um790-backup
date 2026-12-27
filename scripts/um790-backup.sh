@@ -171,7 +171,20 @@ CHECK_RETRY_LOCK="${CHECK_RETRY_LOCK:-10m}"
 # whether the dump is made. It cannot turn a good dump into a missing one.
 SQLITE_BACKUP_TIMEOUT="${SQLITE_BACKUP_TIMEOUT:-900}"
 
-PG_CONTAINERS=(litellm-db mcphub-postgres miniflux-db miniflux-explore-db)
+# Postgres clusters that live on the host this image backs up. Every entry is
+# required: do_dumps dies on the first container that is not running or has no
+# shell, and the snapshot check refuses a snapshot with fewer dumps.
+#
+# litellm-db and mcphub-postgres were REMOVED on 2026-12-27. Both services were
+# migrated off ryzen to the hub box on 2026-12-26 (litellm at 02:44Z, mcphub at
+# 03:42Z), leaving their ryzen containers `Exited (0)` with no service behind
+# them. The 2026-12-27 run died at 08:30Z on `litellm-db not running` (and would
+# have died next on mcphub-postgres) - the list named clusters that are no longer
+# this host's. The hub has NO backup coverage of its own yet (its hub-backup DAG
+# is a disabled, unconfigured skeleton), so these two databases are currently
+# UNBACKED UP until that is stood up; do not treat their absence from this list
+# as coverage.
+PG_CONTAINERS=(miniflux-db miniflux-explore-db)
 # Every SQLite database that restic would otherwise copy as a RAW LIVE FILE.
 #
 # This list is the WAL-safety mechanism, not a curated selection: a database left
@@ -873,7 +886,17 @@ do_config() {
 
   [[ -d $out ]] || die "${out} missing — the preflight phase did not run in this cycle"
 
-  docker ps -a --format '{{.Names}}' | sort > "$out/containers.txt"
+  # The roster EXCLUDES this image's own phase containers. Each Dagu phase is a
+  # `docker run --rm` with a generated name (optimistic_shirley, ...) and no
+  # service behind it, and config and dumps run in PARALLEL. On 2026-12-27 the
+  # roster captured the sibling dumps container, dumps exited ~1s later, and the
+  # `docker inspect` of its name died with "No such object" — so the config
+  # phase, not dumps, was what last_failure recorded that night. Even when the
+  # inspect wins the race, staging them is wrong: the name is new every run, so
+  # each snapshot would add another config/<random>.json for a container that
+  # no longer exists.
+  docker ps -a --format '{{.Names}}\t{{.Image}}' | sort \
+    | awk -F'\t' '$2 !~ /(^|\/)um790-backup(:|$)/ { print $1 }' > "$out/containers.txt"
   local n
   n=$(grep -c . "$out/containers.txt" || true)
   n=${n:-0}
@@ -883,9 +906,21 @@ do_config() {
   local c
   while read -r c; do
     [[ -n $c ]] || continue
-    docker inspect "$c" --format '{{json .}}' > "$out/${c}.json" \
-      || die "docker inspect failed for $c"
+    if ! docker inspect "$c" --format '{{json .}}' > "$out/${c}.json"; then
+      # A container can still vanish between the roster and its inspect — any
+      # short-lived or `--rm` container, or one removed by hand. That is not a
+      # failure: there is nothing left to save. Only a container that STILL
+      # EXISTS and cannot be inspected is one.
+      if docker ps -a --format '{{.Names}}' | grep -qxF -- "$c"; then
+        die "docker inspect failed for $c"
+      fi
+      log "WARNING: container ${c} vanished before inspect — skipped"
+      rm -f "$out/${c}.json"
+      continue
+    fi
   done < "$out/containers.txt"
+  n=$(find "$out" -maxdepth 1 -name '*.json' -type f | grep -c . || true)
+  n=${n:-0}
 
   # The inspect output carries the whole environment, passwords included. Blank the
   # values but keep the keys, so the shape of a config stays recoverable from a

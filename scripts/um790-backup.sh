@@ -251,6 +251,7 @@ SQLITE_DBS=(
   "/srv/docker/vikunja/db/vikunja.db|vikunja"
   "/srv/appdata/msgvault/vectors.db|msgvault-vectors"
   "/srv/appdata/data-download/data-download.db|data-download"
+  "/srv/docker/deepseek-balance/deepseek.db|deepseek-balance"
 )
 #
 # data-download was added on 2026-11-25 by the drift guard itself: the container's
@@ -275,6 +276,26 @@ SQLITE_DBS=(
 # overnight, so there is usually no -wal at 03:30 and this entry takes the
 # staged-copy fallback and logs its nightly WARNING. That WARNING is the designed
 # path, not damage.
+#
+# deepseek-balance was added on 2027-01-01 by the drift guard itself: the container's
+# state database crossed the 10M threshold (10,543,104B) and the 03:30 run died with
+# "undiscovered SQLite >10M ... add it to SQLITE_DBS if it is live".
+#
+# It IS live: both deepseek-balance containers mount /srv/docker/deepseek-balance at
+# /data and point DB_PATH at /data/deepseek.db, keep the file in WAL mode, and at
+# 07:15 on 2027-01-01 there was a 4.1MB -wal and a -shm beside it with mtimes
+# seconds old. It is therefore NOT a STATIC_SQLITE candidate — a raw restic copy
+# would catch it mid-transaction — and it must not be excluded: balance_snapshots
+# (32,903 rows), token_usage_hourly, high_intervals and interval_diagnostics are the
+# service's accumulated history, not rebuildable state.
+#
+# Pre-verified against the live file before pinning: `pragma integrity_check` -> ok,
+# `pragma journal_mode` -> wal, all five tables present (balance_snapshots,
+# high_intervals, interval_diagnostics, token_usage_hourly, token_sync).
+#
+# WAL caveat, same shape as mailroom and dagster-history: if the writers are idle at
+# 03:30 there may be no -wal and this entry takes the staged-copy fallback and logs
+# its nightly WARNING. That WARNING is the designed path, not damage.
 #
 # msgvault-vectors was added on 2026-11-04 by the drift guard itself: msgvault's
 # embedding index (vectors.db, 997M-1.0G) is new since the previous backup and

@@ -265,6 +265,9 @@
 /srv/docker/vikunja/db/vikunja.db
 /srv/docker/vikunja/db/vikunja.db-wal
 /srv/docker/vikunja/db/vikunja.db-shm
+/srv/docker/deepseek-balance/deepseek.db
+/srv/docker/deepseek-balance/deepseek.db-wal
+/srv/docker/deepseek-balance/deepseek.db-shm
 
 # Caches and logs: rebuildable, and noisy in the snapshot diff.
 /srv/docker/open-webui/terminal-data

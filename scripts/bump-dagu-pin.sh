@@ -73,6 +73,22 @@
 #     what it found instead of only what it wanted. A hardcoded filename in a repo
 #     that cannot see the other repo is a coupling nobody validates, and the cost
 #     is a green-image, red-pipeline stall that looks like a backup problem.
+#  5. Build 109 (2027-01-01) failed with `GitHub returned HTTP 500 opening the
+#     PR`, with the image built, 6 of 7 jobs green and the branch already
+#     pushed. A 5xx is GitHub failing to answer, not this script making a bad
+#     request, and the script had no retry for it: `case $code` treated anything
+#     but 201/422 as fatal, so a transient upstream error turned a green image
+#     build into a red pipeline. The PR was opened and merged by hand
+#     (dagu-dags#60), so nothing was stalled - the cost was a red build and a
+#     manual step. `ghwrite_retry` now wraps the two GitHub WRITE calls (open
+#     PR, merge) and retries ONLY 5xx and transport failures - 5 attempts,
+#     exponential backoff from 2s (2+4+8+16 = 30s worst case). 4xx semantics are
+#     untouched: 422 on create is still "already exists", 403/404 on merge is
+#     still fatal. The one change on merge is that 405/409 first asks the PR
+#     whether it is already merged, because a retried merge whose first response
+#     was lost is otherwise indistinguishable from a real conflict. Nothing is
+#     re-pushed, re-committed or recomputed on a retry, so the merge `sha` guard
+#     still means "merge only the commit I pushed".
 set -Eeuo pipefail
 IFS=$'\n\t'
 
@@ -119,6 +135,60 @@ ghapi() {
     -H 'Accept: application/vnd.github+json' \
     -H 'X-GitHub-Api-Version: 2022-11-28' \
     "$@"
+}
+
+# ---------------------------------------------------------------------------
+# retrying a GitHub WRITE call
+# ---------------------------------------------------------------------------
+# A 4xx is a real answer about this request - retrying it just repeats it. A 5xx
+# is GitHub saying it could not answer, and a transport failure is the request
+# never completing at all. Only those two are retried; see HISTORY item 5.
+#
+# This wraps the HTTP call only. Nothing is re-pushed, re-committed or
+# recomputed on a retry, so the merge's `sha` guard still means "merge only the
+# commit I pushed".
+GH_WRITE_ATTEMPTS=${GH_WRITE_ATTEMPTS:-5}
+GH_WRITE_BACKOFF_SEC=${GH_WRITE_BACKOFF_SEC:-2}
+
+# ghwrite_retry <outfile> <curl args...>
+#   Prints the HTTP status of the FINAL attempt on stdout ("000" when there was
+#   no HTTP answer at all), writes that attempt's body to <outfile>, and always
+#   returns 0 so the caller's `case $code` decides what the answer means.
+#   Logs each retry, so a build that succeeded still shows the attempt that
+#   failed first.
+ghwrite_retry() {
+  local out=$1; shift
+  local attempt code rc delay=$GH_WRITE_BACKOFF_SEC
+  for attempt in $(seq 1 "$GH_WRITE_ATTEMPTS"); do
+    # A fresh file each attempt: a stale body from the previous attempt must
+    # never be read as this attempt's answer.
+    rm -f "$out"
+    rc=0
+    code=$(ghapi -o "$out" -w '%{http_code}' "$@") || rc=$?
+    if [[ $rc -ne 0 || -z $code ]]; then
+      # curl exited non-zero (DNS, TLS, connect timeout, connection reset): the
+      # request never got an answer, so nothing happened upstream. Retryable.
+      code=000
+      if (( attempt < GH_WRITE_ATTEMPTS )); then
+        log "GitHub write got no HTTP response (curl exit ${rc}); attempt ${attempt}/${GH_WRITE_ATTEMPTS}, retrying in ${delay}s"
+        sleep "$delay"; delay=$(( delay * 2 ))
+        continue
+      fi
+      printf '%s\n' "$code"
+      return 0
+    fi
+    case $code in
+      5??)
+        if (( attempt < GH_WRITE_ATTEMPTS )); then
+          log "GitHub returned HTTP ${code}; attempt ${attempt}/${GH_WRITE_ATTEMPTS}, retrying in ${delay}s"
+          sleep "$delay"; delay=$(( delay * 2 ))
+          continue
+        fi
+        ;;
+    esac
+    printf '%s\n' "$code"
+    return 0
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -309,15 +379,19 @@ EOF
     --arg body "$PR_BODY" \
     '{title: $title, head: $head, base: "main", body: $body}')
 
-  code=$(ghapi -o "$WORK/pr.json" -w '%{http_code}' -X POST -d "$payload" \
+  code=$(ghwrite_retry "$WORK/pr.json" -X POST -d "$payload" \
     "${API}/repos/${REPO}/pulls")
 
   case $code in
     201) PR_NUMBER=$(jq -r '.number' "$WORK/pr.json")
          log "opened PR #${PR_NUMBER} for ${SHORT}" ;;
-    # Racing a second build that created it first is not a failure.
+    # Racing a second build that created it first is not a failure. A retried
+    # create that collides with one already open lands here too.
     422) log "a PR for ${BRANCH} already exists; leaving it to the next run" ; exit 0 ;;
-    *)   cat "$WORK/pr.json" >&2
+    *)   if [[ -s $WORK/pr.json ]]; then cat "$WORK/pr.json" >&2; fi
+         if [[ $code == 000 ]]; then
+           die "GitHub gave no HTTP response opening the PR after ${GH_WRITE_ATTEMPTS} attempts - the request never completed"
+         fi
          die "GitHub returned HTTP ${code} opening the PR" ;;
   esac
 fi
@@ -338,7 +412,7 @@ merge_payload=$(jq -n \
   --arg title "chore(um790-backup): pin image to ${SHORT} (#${PR_NUMBER})" \
   '{merge_method: "squash", sha: $sha, commit_title: $title}')
 
-code=$(ghapi -o "$WORK/merge.json" -w '%{http_code}' -X PUT -d "$merge_payload" \
+code=$(ghwrite_retry "$WORK/merge.json" -X PUT -d "$merge_payload" \
   "${API}/repos/${REPO}/pulls/${PR_NUMBER}/merge")
 
 case $code in
@@ -350,17 +424,31 @@ case $code in
       || log "could not delete ${BRANCH} (harmless; it is reused next run)"
     ;;
   405|409)
-    # Mergeable came back false, usually because the hosts autocommit to this
-    # repo and moved `main` while we were working.
-    cat "$WORK/merge.json" >&2
+    # TWO DIFFERENT THINGS LOOK LIKE THIS. One is a real conflict: mergeable
+    # came back false, usually because the hosts autocommit moved `main` while
+    # we were working. The other is a retry of a merge that DID succeed, whose
+    # response was lost - the PR is then already merged and this is success.
+    # Ask the PR which it is rather than guessing from the status code.
+    merged=$(ghapi "${API}/repos/${REPO}/pulls/${PR_NUMBER}" \
+      | jq -r '.merged // false' 2>/dev/null || true)
+    if [[ $merged == true ]]; then
+      log "PR #${PR_NUMBER} is already merged - a retried merge whose first response was lost; treating as success"
+      ghapi -o /dev/null -X DELETE "${API}/repos/${REPO}/git/refs/heads/${ENCODED_BRANCH}" \
+        || log "could not delete ${BRANCH} (harmless; it is reused next run)"
+      exit 0
+    fi
+    if [[ -s $WORK/merge.json ]]; then cat "$WORK/merge.json" >&2; fi
     die "PR #${PR_NUMBER} is not mergeable right now (HTTP ${code}). It is open and holds ${SHORT}; merge it by hand or re-run this build."
     ;;
   403|404)
-    cat "$WORK/merge.json" >&2
+    if [[ -s $WORK/merge.json ]]; then cat "$WORK/merge.json" >&2; fi
     die "cannot merge PR #${PR_NUMBER} (HTTP ${code}) - does DAGU_DAGS_TOKEN have write access to ${REPO}, and is main unprotected? The PR is open and holds ${SHORT}."
     ;;
   *)
-    cat "$WORK/merge.json" >&2
+    if [[ -s $WORK/merge.json ]]; then cat "$WORK/merge.json" >&2; fi
+    if [[ $code == 000 ]]; then
+      die "GitHub gave no HTTP response merging PR #${PR_NUMBER} after ${GH_WRITE_ATTEMPTS} attempts; the PR is open and holds ${SHORT}"
+    fi
     die "GitHub returned HTTP ${code} merging PR #${PR_NUMBER}; the PR is open and holds ${SHORT}"
     ;;
 esac
